@@ -1,0 +1,112 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    command:
+      - postgres
+      - -c
+      - shared_buffers=512MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - effective_cache_size=1536MB
+      - -c
+      - max_connections=100
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - track_io_timing=on
+      - -c
+      - synchronous_commit=on
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+      POSTGRES_DB: llmgw
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql:/sql:ro
+    cpus: "2.0"
+    mem_limit: "2g"
+    shm_size: "512m"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bench -d llmgw"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_USER: bench
+      DB_PASSWORD: bench
+      DB_NAME: llmgw
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 1000
+      DEFAULT_POOL_SIZE: 25
+      RESERVE_POOL_SIZE: 5
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+    cpus: "1.0"
+    mem_limit: "256m"
+
+  mock-llm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    entrypoint: ["/usr/local/bin/mock-llm"]
+    environment:
+      ADDR: ":8090"
+      LATENCY_MIN_MS: "${LLM_LATENCY_MIN_MS:-250}"
+      LATENCY_MAX_MS: "${LLM_LATENCY_MAX_MS:-450}"
+    cpus: "1.0"
+    mem_limit: "256m"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_started
+      mock-llm:
+        condition: service_started
+    environment:
+      ADDR: ":8080"
+      STAGE: "${STAGE:-1}"
+      READ_MODE: "${READ_MODE:-auto}"
+      DATABASE_URL: "${DATABASE_URL:-postgres://bench:bench@postgres:5432/llmgw?sslmode=disable}"
+      LLM_URL: "http://mock-llm:8090"
+      DB_MAX_OPEN_CONNS: "${DB_MAX_OPEN_CONNS:-20}"
+      DB_MAX_IDLE_CONNS: "${DB_MAX_IDLE_CONNS:-20}"
+      DB_SIMPLE_PROTOCOL: "${DB_SIMPLE_PROTOCOL:-false}"
+      BATCH_FLUSH_MS: "${BATCH_FLUSH_MS:-100}"
+    ports:
+      - "127.0.0.1:18080:8080"
+    cpus: "2.0"
+    mem_limit: "512m"
+
+  k6:
+    image: grafana/k6:0.56.0
+    profiles: ["bench"]
+    depends_on:
+      - gateway
+    volumes:
+      - ./k6:/scripts:ro
+      - ./results:/results
+    cpus: "2.0"
+    mem_limit: "1g"
+
+volumes:
+  pgdata:
