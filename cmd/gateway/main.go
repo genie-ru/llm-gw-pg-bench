@@ -205,7 +205,9 @@ func (b *stage4Batcher) flush() {
 	}
 	defer tx.Rollback()
 
-	// Single bulk UPDATE using UNNEST for all touched tenants in this 100ms window!
+	// Single bulk UPDATE using VALUES for all touched tenants in this 100ms window,
+	// returning updated remaining quotas so we update only touched keys (no full-table scan).
+	updatedRem := make(map[int]int64, len(ids))
 	if len(ids) > 0 {
 		var sb strings.Builder
 		sb.WriteString("UPDATE tenants AS t SET used_tokens = t.used_tokens + v.delta FROM (VALUES ")
@@ -217,8 +219,22 @@ func (b *stage4Batcher) flush() {
 			fmt.Fprintf(&sb, "($%d::int, $%d::bigint)", i*2+1, i*2+2)
 			args = append(args, id, deltas[id])
 		}
-		sb.WriteString(") AS v(id, delta) WHERE t.id = v.id")
-		if _, err := tx.ExecContext(ctx, sb.String(), args...); err != nil {
+		sb.WriteString(") AS v(id, delta) WHERE t.id = v.id RETURNING t.id, t.quota_tokens - t.used_tokens")
+		rows, err := tx.QueryContext(ctx, sb.String(), args...)
+		if err != nil {
+			b.flushErrors.Add(1)
+			return
+		}
+		for rows.Next() {
+			var id int
+			var rem int64
+			if scanErr := rows.Scan(&id, &rem); scanErr == nil {
+				updatedRem[id] = rem
+			}
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
 			b.flushErrors.Add(1)
 			return
 		}
@@ -253,7 +269,13 @@ func (b *stage4Batcher) flush() {
 	}
 	b.flushedBatches.Add(1)
 	b.flushedRows.Add(int64(len(logs)))
-	_ = b.refreshQuotaCache(ctx)
+	if len(updatedRem) > 0 {
+		b.cacheMu.Lock()
+		for id, rem := range updatedRem {
+			b.quotaCache[id] = rem
+		}
+		b.cacheMu.Unlock()
+	}
 }
 
 type gatewayServer struct {

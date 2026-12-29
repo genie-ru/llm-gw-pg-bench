@@ -10,6 +10,7 @@ const BASE_URL = __ENV.BASE_URL || 'http://gateway:8080';
 const RATE = Number(__ENV.HOT_RATE || '220');
 const DURATION = __ENV.DURATION || '25s';
 const LLM_LATENCY_MS = Number(__ENV.HOT_LLM_LATENCY_MS || '15');
+const TENANT_SPREAD = Number(__ENV.TENANT_SPREAD || '1');
 
 const hotDuration = new Trend('hotkey_write_duration', true);
 const hotErrors = new Rate('hotkey_write_errors');
@@ -29,8 +30,9 @@ export const options = {
 };
 
 export default function () {
+  const tenantId = TENANT_SPREAD > 1 ? 1 + Math.floor(Math.random() * TENANT_SPREAD) : 1;
   const payload = JSON.stringify({
-    tenant_id: 1,
+    tenant_id: tenantId,
     model: 'mock-llm-70b',
     latency_ms: LLM_LATENCY_MS,
   });
